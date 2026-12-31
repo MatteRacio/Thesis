@@ -1,0 +1,809 @@
+---
+title: "Tesi"
+author: "MATTEO"
+date: "2026-09-24"
+output: html_document
+---
+```{r}
+library(GGally)
+library(gbm)
+library(xgboost)
+library(Matrix)
+library(ggplot2)
+library(shapviz)
+```
+#Dataset generation
+
+```{r}
+seed = 42
+set.seed(seed)
+n = 1000
+```
+
+Covariate Generation:
+
+```{r}
+Cov1 = runif(n, 20, 110) #Distribuzione casuali da 20 a 110
+
+Cov2 = rbinom(n, 1, 0.5) #Distribuzione binomiale con 50% esce 0 e 50% esce 1
+
+Cov3 = rnorm(n, 8, 2) #Distibuzione gaussiana con media 8 e ds 2
+
+Cov4 = sample(0:3, n, replace = TRUE, prob = c(0.25, 0.25, 0.25,0.25)) #Variabile categorica a 4 fattori con stessa prob a 25%
+
+Cov5 = rbeta(n, 3, 2) #percentale con picco leggermente oltre la media (3>2)
+
+Cov6 = rpois(n, lambda = 2) #distribuzione poisson, numero di volte che succede un evento con media 2
+
+Cov7 = rlnorm(n, meanlog = 4.6, sdlog = 0.3) #distribuzione log-normale per simulare coda lunga. mean_log = e^4.6 = 100, sd_log = 0.3. ci                                              #saranno molti valori 75 e 135 e alcuni che andranno sui 200,300.. per simulare outliers
+
+Cov8 = rexp(n, rate = 0.1) #distribuzione esponenziale che simula distanza di tempo tra un evento e l'altro. media = 1/rate = 1/0.1 = 10.
+
+Cov9 = rgamma(n, shape = 2, rate = 0.001) #Distribuzione gamma con forte asimmetria verso destra, con media = shape/rate =2/0.001= 2000.                                            
+#I valori saranno concentrati tra 500 e 3.500 ma con valori altissimi come 15.000
+
+Cov10 = runif(n,10,300)
+
+Cov11 = rpois(n, lambda = 6)
+
+Cov12 = sample(1:3, n, replace = TRUE, prob = c(0.40, 0.45, 0.15))
+
+Cov13 = rnorm(n, 7, 1)
+
+Cov14 = runif(n,0,1)
+
+Cov15 = rnorm(n, 4, 0.5)
+
+#Correlated variables
+Cov16 = Cov13 * 1.5 + rnorm(n, mean = 0, sd = 2)
+Cov17 = 500 - 0.004 * Cov10^2 + rnorm(n, mean = 0, sd = 50)
+Cov18 = Cov9 * 0.8 + rnorm(n, mean = 0, sd = 1000)
+Cov19 = 150 - Cov1 + rnorm(n, mean = 0, sd = 15)
+Cov20 = exp(Cov15 / 1.5) + rnorm(n, mean = 0, sd = 8)
+```
+
+Response variable generation introducing heteroskedasticity:
+
+```{r}
+beta0 = 300
+
+mu = beta0 + 
+  0.3 * Cov1 +
+  (-1.5) * Cov2 +
+  150 * (Cov4 == 1) +
+  (-45) * (Cov4 == 2) +
+  80 * (Cov4 == 3) +
+  (-120) * (Cov4 == 4) +
+  (-0.2) * exp(Cov6) +
+  0.6 * Cov7 +
+  (-0.3) * Cov8 +
+  4.9 * log(Cov9+1) +
+  3.6 * sin(Cov10/30) +
+  (-2.9) * sqrt(Cov11) +
+  0.2 * Cov12 +
+  (-0.4) * Cov13^2 +
+  2.5 * Cov15^3 +
+  2.8 * Cov2 * Cov15 +
+  (-1.9) * Cov6 * log(Cov9+1) +
+  0.1 * Cov7 * Cov8 +
+  2.2 * (Cov4 == 3) * Cov8
+
+Y = mu + rnorm(n, mean = 0, sd = 1 + 0.1 * Cov1)
+
+hist(Y,
+     col = "#4C7766",
+     border = "#EBE6E0",
+     main = "Distribution of Y",      # Titolo principale
+     xlab = "Y",                      # Etichetta asse X
+     ylab = "Frequency",              # Etichetta asse Y
+     cex.main = 1.6,                  # Ingrandisce il titolo
+     cex.lab = 1.4,                   # Ingrandisce i nomi degli assi (X e Y)
+     cex.axis = 1)                  # Ingrandisce i numeri sulle scale degli assi
+```
+Dataset formatting:
+
+```{r}
+data.all <- data.frame(
+  Y,Cov1,Cov2,Cov3,Cov4,Cov5,Cov6,Cov7,Cov8,Cov9,Cov10,
+  Cov11,Cov12,Cov13,Cov14,Cov15,Cov16,Cov17,Cov18,Cov19,Cov20
+)
+```
+
+Introduction of some N/A values:
+
+```{r}
+data.all$Cov3[sample(1:n, size = 0.10 * n)] <- NA #10% delle osservazioni in Cov3 = N/A
+data.all$Cov5[sample(1:n, size = 0.05 * n)] <- NA #5% delle osservazioni in Cov5 = N/A
+```
+
+Factorial transformation:
+
+```{r}
+data.all$Cov4 <- as.factor(data.all$Cov4)
+data.all$Cov12 <- as.factor(data.all$Cov12)
+```
+
+```{r}
+head(data.all)
+```
+
+
+Observation of correlations:
+
+```{r,warning=FALSE}
+ggpairs(data.all,
+        columns = c("Y","Cov1","Cov3","Cov5","Cov7","Cov8","Cov9","Cov10","Cov13","Cov14",
+                    "Cov15","Cov16","Cov17","Cov18","Cov19","Cov20"),
+        progress = FALSE,
+        lower = list(continuous = wrap("cor", size = 2, stars = TRUE)),  
+        diag = list(continuous = wrap("densityDiag",fill = "#EBE6E0", color = "#4C7766")),            
+        upper = list(continuous = wrap("points", size = 0.1))) +
+  theme(
+    axis.text.x = element_text(size = 0),  
+    axis.text.y = element_text(size = 0),
+    strip.text.x = element_text(size = 5),  
+    strip.text.y = element_text(size = 5)
+  )
+```
+Immagine per tesi:
+```{r,warning=FALSE}
+ggpairs(data.all,
+        columns = c("Y","Cov1","Cov5","Cov9","Cov10","Cov13",
+                    "Cov15","Cov16","Cov17","Cov18","Cov19","Cov20"),
+        progress = FALSE,
+        lower = list(continuous = wrap("cor", size = 5, stars = TRUE)),  
+        diag = list(continuous = wrap("densityDiag",fill = "#EBE6E0", color = "#326586")),            
+        upper = list(continuous = wrap("points", size = 0.01,color = "#326586",fill = "#EBE6E0"))) +
+  theme(
+    axis.text.x = element_text(size = 0),  
+    axis.text.y = element_text(size = 0),
+    strip.text.x = element_text(size = 15),  
+    strip.text.y = element_text(size = 15)
+  )
+```
+
+obseravtion of heteroschedasticity: 
+
+```{r}
+plot(Cov1, (Y - mu), 
+     main = "Heteroskedasticity",
+     xlab = "Cov1", 
+     ylab = "Absolute Error (Y - mu)",
+     pch = 16, col = "#D9CCDC",
+     cex = 1,
+     cex.main = 1.8,
+     cex.lab = 1.2)   
+
+abline(h = 0, col = "#600107", lwd = 2, lty = 2)
+```
+
+
+```{r}
+#install.packages("writexl")
+#library(writexl)
+#write_xlsx(data.all, "Dataset_Sintetico_Tesi.xlsx")
+```
+
+#Training/Test set
+
+```{r}
+set.seed(42)
+n = dim(data.all)[1]
+select.train = sample(1:n,n*8/10)
+train = data.all[select.train,] #80%
+test = data.all[-select.train,] #20%
+```
+
+#Gradient Boosting
+
+```{r}
+set.seed(42)
+d.explore = 1:4 #Interaction depth
+ntrees.explore = c(500,1000,5000) #number of trees
+lambda.explore = c(0.01,0.1,0.3) #shrinkage
+params = expand.grid(d.explore,ntrees.explore,lambda.explore)
+dim(params)
+```
+
+K-Fold cross validation:
+```{r}
+dim(train)
+n_train <- nrow(train)
+set.seed(42)
+indexes = sample(1:2,size=n_train,replace=TRUE,prob=c(0.8,0.2))
+subtrain = train[which(indexes==1),]
+subtest = train[which(indexes==2),]
+dim(subtrain)
+dim(subtest)
+
+K = 10
+folds = sample(1:K,size=n_train,replace=TRUE)
+
+MSE = matrix(nrow=dim(params)[1],ncol=K)
+```
+
+```{r}
+for(ii in 1: dim(params)[1]){
+  for(jj in 1:K){
+    boost.ii = gbm(Y ~ ., data = train[which(folds != jj),], 
+                   distribution = "gaussian", 
+                   n.trees = params[ii,2], 
+                   interaction.depth = params[ii,1], 
+                   shrinkage = params[ii,3], 
+                   verbose = F)
+    yhat.boost <- predict(boost.ii, 
+                          newdata = train[which(folds == jj),], 
+                          n.trees = params[ii,2])
+    MSE[ii,jj] = mean((yhat.boost - train[which(folds == jj),]$Y)^2)
+    
+  }
+  cat(ii)
+}
+
+MSE.mean = rowMeans(MSE)
+# optimal choice:
+opt.params = params[which.min(MSE.mean),]
+opt.params
+```
+d.explore=4
+n.trees=5000
+lambda=0.01
+
+Training:
+```{r}
+set.seed(42)
+inizio_gbm <- Sys.time()
+boosting.tree <- gbm(Y ~ ., 
+                     data=train,
+                     distribution = "gaussian", 
+                     n.trees = opt.params[2], 
+                     interaction.depth = opt.params[1], 
+                     shrinkage = opt.params[3], 
+                     verbose = F)
+fine_gbm <- Sys.time()
+tempo_gbm <- fine_gbm - inizio_gbm
+
+print(tempo_gbm)
+```
+
+
+```{r}
+boost.pred <- predict(boosting.tree, newdata = test, n.trees = as.numeric(opt.params[2]))
+MSE.boost = mean((boost.pred - test$Y)^2)
+RMSE.boost <- sqrt(MSE.boost)
+MAE.boost <- mean(abs(boost.pred - test$Y))
+gbm_metrics <- data.frame(
+  Model = "GBM",
+  MSE = round(MSE.boost, 2),
+  RMSE = round(RMSE.boost, 2),
+  MAE = round(MAE.boost, 2),
+  Time = round(as.numeric(tempo_gbm, units = "secs"), 2)
+)
+
+print(gbm_metrics)
+```
+Interpretazione risultati
+```{r}
+summary(boosting.tree)
+```
+```{r}
+library(ggplot2)
+
+# 1. Estrai i dati forzandoli in un data frame puro
+dati_importanza <- as.data.frame(summary(boosting.tree, plotit = FALSE))
+
+# Assicuriamoci che i nomi delle colonne siano corretti
+colnames(dati_importanza) <- c("var", "rel.inf")
+
+# ---> NOVITÀ: Seleziona solo le prime 10 righe (le covariate più importanti) <---
+dati_top10 <- head(dati_importanza, 10)
+
+# 2. Crea il grafico usando il nuovo dataframe "dati_top10"
+ggplot(dati_top10, aes(x = reorder(var, rel.inf), y = rel.inf)) +
+  geom_bar(stat = "identity", fill = "#941B21", width = 0.7) +
+  coord_flip() + 
+  labs(
+    title = "Feature Importance - GBM",
+    x = "Covariates",
+    y = "Relative Influence (%)"
+  ) +
+  theme_minimal() +
+  theme(
+    plot.title = element_text(face = "bold", size = 20, hjust = 0.5),
+    axis.text = element_text(size = 11),
+    axis.title = element_text(size = 16),
+    panel.grid.major.y = element_blank()
+  )
+```
+
+
+
+```{r}
+par(mfrow = c(2, 2))
+plot(boosting.tree, i = 'Cov8')
+plot(boosting.tree, i = 'Cov4') 
+plot(boosting.tree, i = 'Cov15')
+plot(boosting.tree, i = 'Cov7')
+```
+```{r}
+library(gridExtra)
+
+# Salva i grafici aggiungendo le dimensioni ingrandite per titoli e assi
+p1 <- plot(boosting.tree, i = 'Cov8', main = "Marginal effect of Cov8", 
+           cex.main = 2, cex.lab = 1.6, font.lab = 2)
+p2 <- plot(boosting.tree, i = 'Cov4', main = "Marginal effect of Cov4", 
+           cex.main = 2, cex.lab = 1.6, font.lab = 2) 
+p3 <- plot(boosting.tree, i = 'Cov15', main = "Marginal effect of Cov15", 
+           cex.main = 2, cex.lab = 1.6, font.lab = 2)
+p4 <- plot(boosting.tree, i = 'Cov7', main = "Marginal effect of Cov7", 
+           cex.main = 2, cex.lab = 1.6, font.lab = 2)
+
+p1 <- update(p1, 
+             main = list(label = "Marginal effect of Cov8", cex = 1.8),
+             xlab = list(cex = 1.5),
+             ylab = list(cex = 1.5))
+
+p2 <- update(p2, 
+             main = list(label = "Marginal effect of Cov42", cex = 1.8),
+             xlab = list(cex = 1.5),
+             ylab = list(cex = 1.5))
+
+p3 <- update(p3, 
+             main = list(label = "Marginal effect of Cov15", cex = 1.8),
+             xlab = list(cex = 1.5),
+             ylab = list(cex = 1.5))
+
+p4 <- update(p4, 
+             main = list(label = "Marginal effect of Cov7", cex = 1.8),
+             xlab = list(cex = 1.5),
+             ylab = list(cex = 1.5))
+
+# Disegna tutti i grafici nella griglia a 2 colonne
+grid.arrange(p1, p2, p3, p4, ncol = 2)
+```
+
+#XGBoost
+
+##One-Hot encoding
+
+```{r}
+old_na_action <- getOption("na.action")
+options(na.action = "na.pass")
+```
+
+
+```{r}
+train_x <- model.matrix(Y ~ . - 1, data = train)
+test_x  <- model.matrix(Y ~ . - 1, data = test)
+```
+
+model.matrix converte in automatico i fattori (es. Cov4) in variabili numeriche dummy (0/1).
+Il "- 1" serve a rimuovere l'intercetta globale che R aggiunge di default.
+
+Estrazionedella variabile target Y:
+```{r}
+train_y <- train$Y
+test_y  <- test$Y
+```
+
+Ripristino dell'impostazione originale di R per pulizia
+```{r}
+options(na.action = old_na_action)
+```
+
+Creazione delle matrici native di XGBoost:
+```{r}
+dtrain <- xgb.DMatrix(data = train_x, label = train_y)
+dtest  <- xgb.DMatrix(data = test_x, label = test_y)
+class(dtrain)
+class(dtest)
+```
+
+```{r}
+head(getinfo(dtrain,'label'))
+head(getinfo(dtest,'label'))
+```
+
+##Grid search
+
+```{r}
+set.seed(42)
+xgb_depth  <- 1:4
+xgb_nrounds <- c(500, 1000, 5000)
+xgb_eta    <- c(0.01, 0.1, 0.3)
+xgb_colsample <- c(0.7,0.8, 1.0)
+xgb_lambda <- c(0, 1)
+xgb_gamma <- c(0,1)
+xgb_params_grid <- expand.grid(
+  max_depth = xgb_depth,
+  nrounds = xgb_nrounds,
+  eta = xgb_eta,
+  colsample_bytree = xgb_colsample,
+  lambda = xgb_lambda,
+  gamma = xgb_gamma
+)
+dim(xgb_params_grid)
+```
+
+```{r}
+MSE_xgb <- matrix(nrow = dim(xgb_params_grid)[1], ncol = K)
+```
+
+Cross Validation:
+```{r}
+for(ii in 1:dim(xgb_params_grid)[1]){
+  for(jj in 1:K){
+    
+    train_fold_x <- train_x[which(folds != jj), ]
+    train_fold_y <- train_y[which(folds != jj)]
+    
+    dtrain_fold <- xgb.DMatrix(data = train_fold_x, label = train_fold_y)
+    
+    val_fold_x <- train_x[which(folds == jj), ]
+    val_fold_y <- train_y[which(folds == jj)]
+    
+    params_list <- list(
+      objective = "reg:squarederror",
+      max_depth = xgb_params_grid[ii, "max_depth"],
+      eta = xgb_params_grid[ii, "eta"],
+      colsample_bytree = xgb_params_grid[ii, "colsample_bytree"],
+      lambda = xgb_params_grid[ii, "lambda"],
+      gamma = xgb_params_grid[ii, "gamma"]
+    )
+    
+    boost.ii <- xgb.train(params = params_list, 
+                          data = dtrain_fold, 
+                          nrounds = xgb_params_grid[ii, "nrounds"], 
+                          verbose = 0)
+    
+    yhat.boost <- predict(boost.ii, newdata = val_fold_x)
+    
+    MSE_xgb[ii, jj] <- mean((yhat.boost - val_fold_y)^2)
+    
+  }
+  cat(ii, " ")
+}
+
+cat("\n")
+
+MSE.mean.xgb <- rowMeans(MSE_xgb)
+
+opt.params.xgb <- xgb_params_grid[which.min(MSE.mean.xgb), ]
+```
+
+```{r}
+print("Best parameters")
+print(opt.params.xgb)
+```
+
+```{r}
+best_params_xgb <- list(
+  objective = "reg:squarederror",
+  max_depth = opt.params.xgb$max_depth,#2
+  eta = opt.params.xgb$eta,#0.1
+  colsample_bytree = opt.params.xgb$colsample_bytree,#1
+  lambda = opt.params.xgb$lambda,#1
+  gamma = opt.params.xgb$gamma#1
+)
+```
+
+```{r}
+set.seed(42)
+inizio_xgb <- Sys.time()
+xgb_final <- xgb.train(
+  params = best_params_xgb,
+  data = dtrain,
+  nrounds = opt.params.xgb$nrounds,#5000
+  verbose = 0
+)
+fine_xgb <- Sys.time()
+tempo_xgb <- fine_xgb - inizio_xgb
+
+print(tempo_xgb)
+```
+
+
+```{r}
+xgb_pred <- predict(xgb_final, newdata = dtest)
+```
+
+```{r}
+MSE.xgb <- mean((xgb_pred - test_y)^2)
+RMSE.xgb <- sqrt(MSE.xgb)
+MAE.xgb <- mean(abs(xgb_pred - test_y))
+xgb_metrics <- data.frame(
+  Model = "XGBoost",
+  MSE = round(MSE.xgb, 4),
+  RMSE = round(RMSE.xgb, 4),
+  MAE = round(MAE.xgb, 4),
+  Time = round(tempo_xgb,4)
+)
+```
+
+```{r}
+print("Metrics:")
+print(xgb_metrics)
+```
+
+
+```{r}
+importanza_xgb <- xgb.importance(model = xgb_final)
+importanza_xgb_percentuale <- importanza_xgb[, c("Feature", "Gain")]
+importanza_xgb_percentuale$Gain <- round(importanza_xgb_percentuale$Gain * 100, 4)
+
+names(importanza_xgb_percentuale) <- c("var", "rel.inf")
+
+print(importanza_xgb_percentuale)
+
+library(ggplot2)
+
+ggplot(importanza_xgb_top10, aes(x = reorder(var, rel.inf), y = rel.inf)) +
+  geom_bar(stat = "identity", fill = "#CA8E82", alpha = 1, width = 0.7) +
+  coord_flip() + 
+  theme_minimal(base_size = 14) +
+  theme_minimal() +
+  labs(title = "Feature importance - XGBoost",
+       x = "Covariates",
+       y = "Relative Influence (%)") +
+  theme(
+    plot.title = element_text(face = "bold", size = 20, hjust = 0.5),
+    axis.text = element_text(size = 11),
+    axis.title = element_text(size = 16),
+    panel.grid.major.y = element_blank(), # Rimuove le griglie orizzontali principali
+  )
+```
+
+```{r,warning=FALSE}
+library(pdp)
+par(mfrow=c(2,2))
+partial(xgb_final, pred.var = "Cov8", train = train_x, plot = TRUE)
+partial(xgb_final, pred.var = "Cov15", train = train_x, plot = TRUE)
+partial(xgb_final, pred.var = "Cov7", train = train_x, plot = TRUE)
+partial(xgb_final, pred.var = "Cov42", train = train_x, plot = TRUE)
+```
+
+```{r}
+library(pdp)
+library(gridExtra)
+
+p1 <- partial(xgb_final, pred.var = "Cov8", train = train_x, plot = TRUE)
+p2 <- partial(xgb_final, pred.var = "Cov42", train = train_x, plot = TRUE)
+p3 <- partial(xgb_final, pred.var = "Cov15", train = train_x, plot = TRUE)
+p4 <- partial(xgb_final, pred.var = "Cov7", train = train_x, plot = TRUE)
+
+p1 <- update(p1, main = "Marginal effect of Cov8")
+p2 <- update(p2, main = "Marginal effect of Cov42")
+p3 <- update(p3, main = "Marginal effect of Cov15")
+p4 <- update(p4, main = "Marginal effect of Cov7")
+
+grid.arrange(p1, p3, p4, p2, ncol = 2)
+```
+
+```{r}
+p1 <- partial(xgb_final, pred.var = "Cov8", train = train_x, plot = TRUE)
+p2 <- partial(xgb_final, pred.var = "Cov42", train = train_x, plot = TRUE)
+p3 <- partial(xgb_final, pred.var = "Cov15", train = train_x, plot = TRUE)
+p4 <- partial(xgb_final, pred.var = "Cov7", train = train_x, plot = TRUE)
+
+# Aggiornamento dei grafici con ingrandimento di titolo ed etichette degli assi
+p1 <- update(p1, 
+             main = list(label = "Marginal effect of Cov8", cex = 1.8),
+             xlab = list(cex = 1.5),
+             ylab = list(cex = 1.5))
+
+p2 <- update(p2, 
+             main = list(label = "Marginal effect of Cov42", cex = 1.8),
+             xlab = list(cex = 1.5),
+             ylab = list(cex = 1.5))
+
+p3 <- update(p3, 
+             main = list(label = "Marginal effect of Cov15", cex = 1.8),
+             xlab = list(cex = 1.5),
+             ylab = list(cex = 1.5))
+
+p4 <- update(p4, 
+             main = list(label = "Marginal effect of Cov7", cex = 1.8),
+             xlab = list(cex = 1.5),
+             ylab = list(cex = 1.5))
+
+grid.arrange(p1, p3, p4, p2, ncol = 2)
+```
+
+
+#Comparison
+
+```{r}
+gbm_metrics$Time <- round(as.numeric(tempo_gbm, units = "secs"), 4)
+xgb_metrics$Time <- round(as.numeric(tempo_xgb, units = "secs"), 4)
+
+confronto_finale <- rbind(gbm_metrics, xgb_metrics)
+
+print(confronto_finale)
+```
+
+Residuals vs fitted values
+```{r}
+res_gbm <- test$Y - boost.pred
+res_xgb <- test_y - xgb_pred
+
+# Definisci i limiti dell'asse Y che preferisci
+y_min <- -260
+y_max <- 110
+
+par(mfrow = c(1, 2))
+
+# Plot 1: GBM
+plot(boost.pred, res_gbm, col = "#8B0000", pch = 16,
+     main = "GBM", xlab = "Fitted Values", ylab = "Residuals",
+     ylim = c(y_min, y_max),   # Impostazione manuale dell'asse Y
+     cex.main = 1.8, 
+     cex.lab = 1.4)
+abline(h = 0, col = "black", lwd = 2, lty = 2)
+
+# Plot 2: XGBoost
+plot(xgb_pred, res_xgb, col = "steelblue", pch = 16,
+     main = "XGBoost", xlab = "Fitted Values", ylab = "Residuals",
+     ylim = c(y_min, y_max),   # Impostazione manuale dell'asse Y
+     cex.main = 1.8, 
+     cex.lab = 1.4)
+abline(h = 0, col = "black", lwd = 2, lty = 2)
+
+# Ripristina il layout normale
+par(mfrow = c(1, 1))
+```
+
+A visual comparison of the residuals against the fitted values for both models provides empirical confirmation of the previously discussed performance metrics. A fundamental difference emerges in the scale of prediction errors and the management of outliers. The GBM residual plot reveals severe deviations, with extreme negative residuals plunging to approximately -250. In contrast, the XGBoost residual distribution is significantly more compact, bounding its most extreme negative errors just below -100. This visual contraction of extreme outliers demonstrates the practical effectiveness of XGBoost's regularization techniques in stabilizing predictions, directly explaining the substantial improvements observed in both the MSE and RMSE.
+
+Y real vs Y predic
+
+```{r}
+par(mfrow = c(1, 2))
+
+plot(test$Y, boost.pred, col = "blue", pch = 16,
+     main = "GBM", 
+     xlab = "Actual Y", ylab = "Predicted Y")
+abline(0, 1, col = "red", lwd = 2, lty = 2)
+
+plot(test_y, xgb_pred, col = "darkorange", pch = 16,
+     main = "XGBoost", 
+     xlab = "Actual Y", ylab = "Predicted Y")
+abline(0, 1, col = "red", lwd = 2, lty = 2)
+
+par(mfrow = c(1, 1))
+```
+Sia il GBM sia XGBoost sono riusciti a decifrare le complesse relazioni matematiche e non-lineari nascoste nel dataset.
+Nel grafico del GBM si notano alcune "sbavature" evidenti: ci sono punti blu nettamente staccati dalla diagonale, in particolare una forte sovrastima in corrispondenza di una Y reale pari a circa 200, e un'altra vicino a 450. Guardando il pannello di destra, XGBoost è riuscito a contenere queste previsioni anomale, riavvicinando i punti alla linea rossa.
+Osservando l'intera diagonale, la nuvola di punti arancioni di XGBoost risulta visibilmente più "stretta" e densa attorno alla linea di perfezione rispetto alla nuvola blu. Questa è la rappresentazione visiva diretta del crollo dell'RMSE osservato nella tabella delle metriche.
+
+#Explainable Machine Learning
+
+##Lime
+
+```{r}
+library(lime)
+model_type(xgb_final)
+```
+
+```{r}
+train_lime <- as.data.frame(train_x)
+test_lime <- as.data.frame(test_x)
+```
+
+```{r}
+explainer <- lime(x = train_lime, 
+                  model = xgb_final,
+                  preprocess = NULL,
+                  bin_continuous = TRUE,
+                  n_bins = 5,
+                  quantile_bins = TRUE,
+                  use_density = TRUE)
+```
+
+```{r}
+explanations <- explain(x = test_lime [c (1 ,2 ,3 ,5) ,] , 
+                        explainer = explainer, 
+                        n_features = 5,
+                        kernel_width = NULL, #NULL      
+                        dist_fun = "gower",  #"gower"
+                        n_permutations = 5000, #5000
+                        feature_select = "auto") #"auto"
+plot_features(explanations) +
+  theme(
+    strip.text = element_text(size = 20, face = "bold"), # Ingrandisce i titoli sopra ciascun grafico
+    axis.title = element_text(size = 20, face = "bold"), # Ingrandisce i nomi degli assi
+    axis.text = element_text(size = 14)                 # Ingrandisce le etichette delle variabili e dei valori
+  )
+```
+
+
+```{r}
+plot_explanations(explanations) +
+  labs(
+    title = "LIME Explanation Matrix", # Titolo del grafico
+    x = "Case",                         # Etichetta asse X (opzionale)
+    y = "Feature"                      # Etichetta asse Y (opzionale)
+  ) +
+  theme(
+    plot.title = element_text(size = 20, face = "bold", hjust = 0.5), # Ingrandisce e centra il titolo
+    axis.title = element_text(size = 16),              # Ingrandisce i nomi degli assi (X e Y)
+    axis.text = element_text(size = 10),                              # Ingrandisce i valori/nomi lungo gli assi
+    strip.text = element_text(size = 13)               # Ingrandisce le etichette in alto dei riquadri
+  )
+```
+
+##SHAP
+
+```{r}
+shp = shapviz(xgb_final, X_pred = test_x, X = as.data.frame(test_x))
+shp_i = shapviz(xgb_final, X_pred = test_x, X = as.data.frame(test_x), interactions = TRUE)
+```
+
+###Global Importance
+
+```{r}
+sv_importance(shp, kind = "beeswarm") + 
+  theme_bw() + 
+  labs(title = "SHAP Global Feature Importance") +
+  theme(
+    plot.title = element_text(hjust = 0.5, face = "bold", size = 16),
+    axis.title = element_text(size = 12, face = "bold"),              
+    axis.text = element_text(size = 11)                              
+  )
+```
+
+
+### Dependence Plot
+
+```{r}
+sv_dependence(shp, v = c("Cov8", "Cov15", "Cov7", "Cov42"), share_y = TRUE) & 
+  theme_bw() & 
+  theme(
+    axis.title.y = element_text(size = 16) 
+  )
+```
+
+###Interaction Plots
+
+```{r}
+sv_interaction(shp_i, max_display = 6) +
+  theme_bw() +
+  labs(title = "SHAP Interaction Matrix") +
+  theme(plot.title = element_text(hjust = 0.5, face = "bold", size = 18)) +
+  scale_x_continuous(n.breaks = 3)
+```
+```{r}
+sv_interaction(shp_i, kind = "bar", fill = "darkred") +
+  theme_bw() +
+  labs(title = "SHAP Interaction Importance Plot") +
+  theme(plot.title = element_text(hjust = 0.5, face = "bold", size = 18))
+```
+
+```{r}
+sv_dependence(shp_i, v = "Cov8", color_var = "auto", interactions = TRUE) +
+  theme_bw() +
+  labs(title = "SHAP Interaction Dependence Plot") +
+  theme(
+    plot.title = element_text(hjust = 0.5, face = "bold", size = 18),
+    axis.title.y = element_text(size = 14)
+  )
+```
+
+###Local Interpretation
+
+```{r}
+sv_waterfall(shp, row_id = 1) +
+  labs(title = "Single Prediction Waterfall Plot") +
+  theme(
+    plot.title = element_text(hjust = 0.5, face = "bold", size = 16),
+    axis.text = element_text(size = 11)
+  )
+```
+
+```{r}
+sv_waterfall(shp, shp$X$Cov42 == 1) +
+  labs(title = "GROUP MEAN WATERFALL PLOT") +
+  theme(
+    plot.title = element_text(hjust = 0.5, face = "bold", size = 16),
+    axis.text = element_text(size = 11)
+  )
+```
